@@ -157,7 +157,7 @@ void MeshBlock::ProblemGenerator(ParameterInput *pin) {
           dist_sq=x3*x3;
         }
 
-        phydro->u(IDN,k,j,i) = 1.0;
+        phydro->u(IDN,k,j,i) = 0.0001;
         phydro->u(IM1,k,j,i) = vx;
         phydro->u(IM2,k,j,i) = vy;
         phydro->u(IM3,k,j,i) = vz;
@@ -166,7 +166,7 @@ void MeshBlock::ProblemGenerator(ParameterInput *pin) {
         }
 
         if (CR_ENABLED) {
-            pcr->u_cr(CRE,k,j,i) = std::exp(-40.0*(dist_sq));
+            pcr->u_cr(CRE,k,j,i) = 2-std::abs(x1);
             if (direction == 0) {
               pcr->u_cr(CRF1,k,j,i) = vx*4.0*std::exp(-40.0*dist_sq)/(3.0*pcr->vmax)
                                    +80*x1*std::exp(-40.0*dist_sq)/sigma;
