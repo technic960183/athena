@@ -169,8 +169,10 @@ void MeshBlock::ProblemGenerator(ParameterInput *pin) {
             // pcr->u_cr(CRE,k,j,i) = (std::abs(x1)<=2.0-TINY_NUMBER) ? 2-std::abs(x1) : TINY_NUMBER;
             pcr->u_cr(CRE,k,j,i) = (std::abs(x1)<=1.0) ? 2-std::abs(x1) : 1.0;
             if (direction == 0) {
-              pcr->u_cr(CRF1,k,j,i) = vx*4.0*std::exp(-40.0*dist_sq)/(3.0*pcr->vmax)
-                                   +80*x1*std::exp(-40.0*dist_sq)/sigma;
+              pcr->u_cr(CRF1,k,j,i) = vx*4.0*pcr->u_cr(CRE,k,j,i)/(3.0*pcr->vmax)
+                                   -((x1<=0.0) ? 1.0 : -1.0)/sigma;
+              //pcr->u_cr(CRF1,k,j,i) = vx*4.0*std::exp(-40.0*dist_sq)/(3.0*pcr->vmax)
+              //                     +80*x1*std::exp(-40.0*dist_sq)/sigma;
               pcr->u_cr(CRF2,k,j,i) = 0.0;
               pcr->u_cr(CRF3,k,j,i) = 0.0;
             } else if (direction == 1) {
