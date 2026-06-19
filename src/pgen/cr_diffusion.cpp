@@ -167,7 +167,12 @@ void MeshBlock::ProblemGenerator(ParameterInput *pin) {
 
         if (CR_ENABLED) {
             // pcr->u_cr(CRE,k,j,i) = (std::abs(x1)<=2.0-TINY_NUMBER) ? 2-std::abs(x1) : TINY_NUMBER;
-            pcr->u_cr(CRE,k,j,i) = (std::abs(x1)<=1.0) ? 2-std::abs(x1) : 1.0;
+            if (direction == 0)
+              pcr->u_cr(CRE,k,j,i) = (std::abs(x1)<=1.0) ? 2-std::abs(x1) : 1.0;
+            else if (direction == 1)
+              pcr->u_cr(CRE,k,j,i) = (std::abs(x2)<=1.0) ? 2-std::abs(x2) : 1.0;
+            else if (direction == 2)
+              pcr->u_cr(CRE,k,j,i) = (std::abs(x3)<=1.0) ? 2-std::abs(x3) : 1.0;
             if (direction == 0) {
               pcr->u_cr(CRF1,k,j,i) = vx*4.0*pcr->u_cr(CRE,k,j,i)/(3.0*pcr->vmax)
                                    -((x1<=0.0) ? 1.0 : -1.0)/sigma;
@@ -214,7 +219,7 @@ void MeshBlock::ProblemGenerator(ParameterInput *pin) {
     for (int k=ks; k<=ke; ++k) {
       for (int j=js; j<=je; ++j) {
         for (int i=is; i<=ie+1; ++i) {
-          pfield->b.x1f(k,j,i) = 1.0;
+          pfield->b.x1f(k,j,i) = (direction == 0) ? 1.0 : 0.0;
         }
       }
     }
@@ -222,7 +227,7 @@ void MeshBlock::ProblemGenerator(ParameterInput *pin) {
       for (int k=ks; k<=ke; ++k) {
         for (int j=js; j<=je+1; ++j) {
           for (int i=is; i<=ie; ++i) {
-            pfield->b.x2f(k,j,i) = 0.0;
+            pfield->b.x2f(k,j,i) = (direction == 1) ? 1.0 : 0.0;
           }
         }
       }
@@ -231,7 +236,7 @@ void MeshBlock::ProblemGenerator(ParameterInput *pin) {
       for (int k=ks; k<=ke+1; ++k) {
         for (int j=js; j<=je; ++j) {
           for (int i=is; i<=ie; ++i) {
-            pfield->b.x3f(k,j,i) = 0.0;
+            pfield->b.x3f(k,j,i) = (direction == 2) ? 1.0 : 0.0;
           }
         }
       }
