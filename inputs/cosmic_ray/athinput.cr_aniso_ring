@@ -1,0 +1,58 @@
+<comment>
+problem   = Jiang & Oh 2018, 4.1.5b - anisotropic diffusion along circular B field (analytic Eq. 28)
+configure = --prob=cr_diffusion -cr -b -omp -hdf5
+note      = sigma(par)=100 -> sigma'_par=1; sigma_perp=1.e8 -> sigma'_perp=1.e6 (vmax=100)
+
+<job>
+problem_id = crring
+
+<output1>
+file_type   = hdf5
+variable    = prim
+dt          = 0.05
+
+<time>
+cfl_number = 0.3
+nlim       = -1
+tlim       = 0.26
+ncycle_out = 500
+
+<mesh>
+nx1    = 256
+x1min  = -1.0
+x1max  = 1.0
+ix1_bc = outflow
+ox1_bc = outflow
+nx2    = 256
+x2min  = -1.0
+x2max  = 1.0
+ix2_bc = outflow
+ox2_bc = outflow
+nx3    = 1
+x3min  = -1.0
+x3max  = 1.0
+ix3_bc = periodic
+ox3_bc = periodic
+num_threads = 16
+
+<meshblock>
+nx1 = 64
+nx2 = 64
+nx3 = 1
+
+<hydro>
+gamma  = 1.6666666666667
+dfloor = 1.e-8
+pfloor = 1.e-7
+
+<cr>
+vmax     = 100
+vs_flag  = 0
+src_flag = 0
+
+<problem>
+iprob      = 7
+sigma      = 100.0
+sigma_perp = 1.e8
+pgas       = 1.0
+dump_interval = 0.05

@@ -13,10 +13,30 @@
  * You should have received a copy of GNU GPL in the file LICENSE included in the code
  * distribution.  If not see <http://www.gnu.org/licenses/>.
  *====================================================================================*/
+//======================================================================================
+//! \file cr_diffusion.cpp
+//  \brief Jiang & Oh (2018) cosmic-ray transport test problems (paper Section 4),
+//         selected with <problem>/iprob:
+//    1 : 4.1.1  1D CR streaming, Gaussian profile
+//    2 : 4.1.1  1D CR streaming, triangular profile (analytic Eq. 20)
+//    3 : 4.1.2  2D CR streaming along a diagonal B field
+//    4 : 4.1.3  bottleneck effect (1D cloud, fixed-Ec / reflecting-Fc inner-x1 BC)
+//    5 : 4.1.4  1D CR diffusion of a Gaussian (analytic Eq. 25; static or moving)
+//    6 : 4.1.5a 2D anisotropic diffusion along a diagonal B field
+//    7 : 4.1.5b 2D anisotropic diffusion along circular B field (analytic Eq. 28)
+//    8 : 4.2.1  1D CR-driven waves, mixed streaming + diffusion (full coupling)
+//
+//  IMPORTANT (sigma convention, verified empirically):
+//    The input interaction coefficient maps to the parallel diffusion coefficient as
+//        kappa_par = vmax / (3 * sigma)
+//    i.e. <problem>/sigma carries an extra factor of vmax relative to the paper's
+//    sigma'_c.  To reproduce a paper value, set sigma = vmax * sigma'_paper
+//    (e.g. paper 4.1.4 sigma'=10 -> sigma=1000 with vmax=100).
+//======================================================================================
 
 // C++ headers
 #include <algorithm>  // min
-#include <cmath>      // sqrt
+#include <cmath>      // sqrt, tanh, atan2
 #include <fstream>
 #include <iostream>   // endl
 #include <sstream>    // stringstream
@@ -38,47 +58,83 @@
 #include "../mesh/mesh.hpp"
 #include "../parameter_input.hpp"
 
-
-//======================================================================================
-//! \fn void MeshBlock::ProblemGenerator(ParameterInput *pin)
-//  \brief cosmic ray diffusion test
-//======================================================================================
-
-static Real sigma = 1.e3;
-static Real vx = 0.0;
-static Real vy = 0.0;
-static Real vz = 0.0;
-static int direction = 0;
+// ---------------------------------------------------------------------------
+// Problem parameters (file scope, shared with opacity / BC / history callbacks)
+static int  iprob       = 5;
+static Real sigma_par   = 1.e3;   // interaction coeff parallel to B  (= vmax*sigma'_par)
+static Real sigma_perp  = 1.e3;   // interaction coeff perpendicular to B
+static Real vx = 0.0, vy = 0.0, vz = 0.0;  // background flow velocity
+static Real pgas = 1.0;           // (uniform) gas pressure
+// bottleneck (iprob=4)
+static Real rho_c = 1.0, rho_h = 0.1, x0_cloud = 200.0, dx_cloud = 25.0;
+static Real ec_left = 3.0;        // fixed Ec at the inner-x1 (left) boundary
 
 void Diffusion(MeshBlock *pmb, AthenaArray<Real> &u_cr,
-        AthenaArray<Real> &prim, AthenaArray<Real> &bcc);
+               AthenaArray<Real> &prim, AthenaArray<Real> &bcc);
+void BottleneckHydroInnerX1(MeshBlock *pmb, Coordinates *pco, AthenaArray<Real> &prim,
+               FaceField &b, Real time, Real dt,
+               int il, int iu, int jl, int ju, int kl, int ku, int ngh);
+void BottleneckCRInnerX1(MeshBlock *pmb, Coordinates *pco, CosmicRay *pcr,
+               const AthenaArray<Real> &w, FaceField &b, AthenaArray<Real> &u_cr,
+               Real time, Real dt,
+               int il, int iu, int jl, int ju, int kl, int ku, int ngh);
+Real TotalCREnergy(MeshBlock *pmb, int iout);
 
+// cloud density profile (paper Eq. 24): rho_h + (rho_c-rho_h)*sech^2((x-x0)/dx)
+static inline Real CloudRho(Real x) {
+  Real t = std::tanh((x - x0_cloud)/dx_cloud);
+  return rho_h + (rho_c - rho_h)*(1.0 - t*t);
+}
+
+//======================================================================================
+//! \fn void Mesh::InitUserMeshData(ParameterInput *pin)
+//  \brief read parameters; enroll user BCs / history outputs
+//======================================================================================
+void Mesh::InitUserMeshData(ParameterInput *pin) {
+  iprob      = pin->GetOrAddInteger("problem", "iprob", 5);
+  sigma_par  = pin->GetOrAddReal("problem", "sigma", 1.e3);
+  sigma_perp = pin->GetOrAddReal("problem", "sigma_perp", sigma_par);
+  vx         = pin->GetOrAddReal("problem", "vx", 0.0);
+  vy         = pin->GetOrAddReal("problem", "vy", 0.0);
+  vz         = pin->GetOrAddReal("problem", "vz", 0.0);
+  pgas       = pin->GetOrAddReal("problem", "pgas", 1.0);
+  rho_c      = pin->GetOrAddReal("problem", "rho_c", 1.0);
+  rho_h      = pin->GetOrAddReal("problem", "rho_h", 0.1);
+  x0_cloud   = pin->GetOrAddReal("problem", "x0_cloud", 200.0);
+  dx_cloud   = pin->GetOrAddReal("problem", "dx_cloud", 25.0);
+  ec_left    = pin->GetOrAddReal("problem", "ec_left", 3.0);
+  if (iprob == 4) {  // bottleneck: fixed-Ec / reflecting-Fc inner-x1 boundary
+    EnrollUserBoundaryFunction(BoundaryFace::inner_x1, BottleneckHydroInnerX1);
+    EnrollUserCRBoundaryFunction(BoundaryFace::inner_x1, BottleneckCRInnerX1);
+  }
+  if (iprob == 8) {  // CR-driven waves: track total CR energy for energy-exchange plot
+    AllocateUserHistoryOutput(1);
+    EnrollUserHistoryOutput(0, TotalCREnergy, "Ec");
+  }
+}
+
+//======================================================================================
+//! \fn void Mesh::UserWorkAfterLoop(ParameterInput *pin)
+//  \brief L1 error vs the analytic Gaussian-diffusion solution (iprob=5 only)
+//======================================================================================
 void Mesh::UserWorkAfterLoop(ParameterInput *pin) {
-  // calculate the anaysis solution and compare
-  //find the time, going through all the mesh block
+  if (iprob != 5) return;  // analytic check only for the 1D diffusion test
+
   MeshBlock *pmb = my_blocks(0);
   Real vmax = pmb->pcr->vmax;
-  Real sum_error=0.0;
-  int num_cell=0;
-  Real diff_coef=vmax/(3.0*sigma);
-  for(int nb=0; nb<nblocal; ++nb) {
-    pmb=my_blocks(nb);
-    int ks=pmb->ks; int ke=pmb->ke; int js=pmb->js; int je=pmb->je;
-    int is=pmb->is; int ie=pmb->ie;
-    for(int k=ks; k<=ke; ++k) {
-      for(int j=js; j<=je; ++j) {
-        for(int i=is; i<=ie; ++i) {
+  Real sum_error = 0.0;
+  int num_cell = 0;
+  Real diff_coef = vmax/(3.0*sigma_par);    // kappa_par = vmax/(3*sigma)
+  for (int nb=0; nb<nblocal; ++nb) {
+    pmb = my_blocks(nb);
+    int ks=pmb->ks, ke=pmb->ke, js=pmb->js, je=pmb->je, is=pmb->is, ie=pmb->ie;
+    for (int k=ks; k<=ke; ++k) {
+      for (int j=js; j<=je; ++j) {
+        for (int i=is; i<=ie; ++i) {
           Real x1 = pmb->pcoord->x1v(i);
-          Real x2 = pmb->pcoord->x2v(j);
-          Real x3 = pmb->pcoord->x3v(k);
-
-          Real dist_sq=(x1-vx*time)*(x1-vx*time);
-          if (direction == 1)
-            dist_sq=(x2-vy*time)*(x2-vy*time);
-          else if (direction == 2)
-            dist_sq=(x3-vz*time)*(x3-vz*time);
-          Real sol = std::exp(-40.0*dist_sq/(4*diff_coef*time*40.0
-                                             + 1.0))/std::sqrt(4*diff_coef*time*40+1);
+          Real dist_sq = (x1-vx*time)*(x1-vx*time);
+          Real sol = std::exp(-40.0*dist_sq/(4*diff_coef*time*40.0 + 1.0))
+                     /std::sqrt(4*diff_coef*time*40+1);
           sum_error += std::abs(pmb->pcr->u_cr(CRE,k,j,i)-sol);
           num_cell++;
         }
@@ -87,38 +143,31 @@ void Mesh::UserWorkAfterLoop(ParameterInput *pin) {
   }
 
 #ifdef MPI_PARALLEL
-  MPI_Allreduce(&sum_error, &sum_error, 1, MPI_DOUBLE,MPI_SUM, MPI_COMM_WORLD);
-  MPI_Allreduce(&num_cell, &num_cell, 1, MPI_INT,MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(MPI_IN_PLACE, &sum_error, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(MPI_IN_PLACE, &num_cell, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
 #endif
 
   if (Globals::my_rank == 0) {
     sum_error /= num_cell;
-    std::string fname;
-    fname.assign("diffusion_error.dat");
+    std::string fname("diffusion_error.dat");
     std::stringstream msg;
     FILE *pfile;
-
     if ((pfile = fopen(fname.c_str(),"r")) != NULL) {
       if ((pfile = freopen(fname.c_str(),"a",pfile)) == NULL) {
-        msg << "### FATAL ERROR in function [Mesh::UserWorkAfterLoop]"
-            << std::endl << "Error output file could not be opened" <<std::endl;
+        msg << "### FATAL ERROR in function [Mesh::UserWorkAfterLoop]" << std::endl
+            << "Error output file could not be opened" << std::endl;
         throw std::runtime_error(msg.str().c_str());
       }
-
-    // The file does not exist -- open the file in write mode and add headers
     } else {
       if ((pfile = fopen(fname.c_str(),"w")) == NULL) {
-        msg << "### FATAL ERROR in function [Mesh::UserWorkAfterLoop]"
-            << std::endl << "Error output file could not be opened" <<std::endl;
+        msg << "### FATAL ERROR in function [Mesh::UserWorkAfterLoop]" << std::endl
+            << "Error output file could not be opened" << std::endl;
         throw std::runtime_error(msg.str().c_str());
       }
-      fprintf(pfile,"# Nx1  Nx2  Nx3  vx  vy  sigma  time  error");
-      fprintf(pfile,"\n");
+      fprintf(pfile,"# Nx1  Nx2  Nx3  vx  vy  vz  sigma  time  error\n");
     }
-
-    // write errors
     fprintf(pfile,"%d  %d  %d",mesh_size.nx1,mesh_size.nx2,mesh_size.nx3);
-    fprintf(pfile,"  %e  %e  %e  %e  %e  %e\n",vx, vy, vz, sigma,time,sum_error);
+    fprintf(pfile,"  %e  %e  %e  %e  %e  %e\n",vx,vy,vz,sigma_par,time,sum_error);
     fclose(pfile);
   }
 }
@@ -129,223 +178,271 @@ void MeshBlock::InitUserMeshBlockData(ParameterInput *pin) {
   }
 }
 
+//======================================================================================
+//! \fn void MeshBlock::ProblemGenerator(ParameterInput *pin)
+//======================================================================================
 void MeshBlock::ProblemGenerator(ParameterInput *pin) {
-  // read in the mean velocity, diffusion coefficient
-  direction = pin->GetOrAddReal("problem","direction",0);
-  if (direction == 0)
-    vx = pin->GetOrAddReal("problem","v0",0);
-  else if (direction == 1)
-    vy = pin->GetOrAddReal("problem","v0",0);
-  else if (direction == 2)
-    vz = pin->GetOrAddReal("problem","v0",0);
-
-  sigma = pin->GetOrAddReal("problem","sigma",1.e3);
-
   Real gamma = peos->GetGamma();
-  // Initialize hydro variable
-  for(int k=ks; k<=ke; ++k) {
+  Real pi = 4.0*std::atan(1.0);
+
+  for (int k=ks; k<=ke; ++k) {
     for (int j=js; j<=je; ++j) {
       for (int i=is; i<=ie; ++i) {
         Real x1 = pcoord->x1v(i);
         Real x2 = pcoord->x2v(j);
-        Real x3 = pcoord->x3v(k);
+        Real r2 = x1*x1 + x2*x2;
 
-        Real dist_sq=x1*x1;
-        if (direction ==1) {
-          dist_sq=x2*x2;
-        } else if (direction == 2) {
-          dist_sq=x3*x3;
-        }
-
-        phydro->u(IDN,k,j,i) = 1;
-        phydro->u(IM1,k,j,i) = vx;
-        phydro->u(IM2,k,j,i) = vy;
-        phydro->u(IM3,k,j,i) = vz;
+        // -------- gas variables --------
+        Real rho = 1.0;
+        if (iprob == 4) rho = CloudRho(x1);
+        phydro->u(IDN,k,j,i) = rho;
+        phydro->u(IM1,k,j,i) = rho*vx;
+        phydro->u(IM2,k,j,i) = rho*vy;
+        phydro->u(IM3,k,j,i) = rho*vz;
         if (NON_BAROTROPIC_EOS) {
-          phydro->u(IEN,k,j,i) = 0.5*(vx*vx+vy*vy+vz*vz)+1.0/(gamma-1.0);
+          phydro->u(IEN,k,j,i) = 0.5*rho*(vx*vx+vy*vy+vz*vz) + pgas/(gamma-1.0);
         }
 
+        // -------- cosmic-ray energy density --------
+        Real ec = 1.0;
+        switch (iprob) {
+          case 1: ec = std::exp(-40.0*x1*x1); break;                 // Gaussian 1D
+          case 2: ec = (std::abs(x1)<=1.0) ? 2.0-std::abs(x1) : 1.0; break;  // triangular
+          case 3: ec = std::exp(-40.0*r2); break;                    // Gaussian 2D
+          case 4: ec = 1.e-6; break;                                 // bottleneck
+          case 5: ec = std::exp(-40.0*x1*x1); break;                 // diffusion 1D
+          case 6: ec = std::exp(-40.0*r2); break;                    // aniso diffusion 2D
+          case 7: {                                                  // ring (Eq. 27)
+            Real r = std::sqrt(r2);
+            Real phi = std::atan2(x2, x1);
+            ec = (r > 0.5 && r < 0.7 && std::abs(phi) < pi/12.0) ? 12.0 : 10.0;
+            break;
+          }
+          case 8: ec = 20.0 + 10.0*std::sin(pi*x1); break;           // CR-driven waves
+          default: ec = std::exp(-40.0*x1*x1);
+        }
         if (CR_ENABLED) {
-            // pcr->u_cr(CRE,k,j,i) = (std::abs(x1)<=2.0-TINY_NUMBER) ? 2-std::abs(x1) : TINY_NUMBER;
-            if (direction == 0)
-              pcr->u_cr(CRE,k,j,i) = (std::abs(x1)<=1.0) ? 2-std::abs(x1) : 1.0;
-            else if (direction == 1)
-              pcr->u_cr(CRE,k,j,i) = (std::abs(x2)<=1.0) ? 2-std::abs(x2) : 1.0;
-            else if (direction == 2)
-              pcr->u_cr(CRE,k,j,i) = (std::abs(x3)<=1.0) ? 2-std::abs(x3) : 1.0;
-            if (direction == 0) {
-              pcr->u_cr(CRF1,k,j,i) = vx*4.0*pcr->u_cr(CRE,k,j,i)/(3.0*pcr->vmax)
-                                   -((x1<=0.0) ? 1.0 : -1.0)/sigma;
-              //pcr->u_cr(CRF1,k,j,i) = vx*4.0*std::exp(-40.0*dist_sq)/(3.0*pcr->vmax)
-              //                     +80*x1*std::exp(-40.0*dist_sq)/sigma;
-              pcr->u_cr(CRF2,k,j,i) = 0.0;
-              pcr->u_cr(CRF3,k,j,i) = 0.0;
-            } else if (direction == 1) {
-              pcr->u_cr(CRF2,k,j,i) = vy*4.0*std::exp(-40.0*dist_sq)/(3.0*pcr->vmax)
-                                   +80*x2*std::exp(-40.0*dist_sq)/sigma;
-              pcr->u_cr(CRF1,k,j,i) = 0.0;
-              pcr->u_cr(CRF3,k,j,i) = 0.0;
-            } else if (direction == 2) {
-              pcr->u_cr(CRF3,k,j,i) = vz*4.0*std::exp(-40.0*dist_sq)/(3.0*pcr->vmax)
-                                   +80*x3*std::exp(-40.0*dist_sq)/sigma;
-              pcr->u_cr(CRF1,k,j,i) = 0.0;
-              pcr->u_cr(CRF2,k,j,i) = 0.0;
-            }
+          pcr->u_cr(CRE,k,j,i)  = ec;
+          pcr->u_cr(CRF1,k,j,i) = 0.0;   // relax from zero flux (convention-agnostic)
+          pcr->u_cr(CRF2,k,j,i) = 0.0;
+          pcr->u_cr(CRF3,k,j,i) = 0.0;
         }
       }
     }
   }
-  //Need to set opactiy sigma in the ghost zones
+
+  // ---- set sigma in (and beyond) ghost zones; opacity fn refreshes active zones ----
   if (CR_ENABLED) {
-  // Default values are 1/3
     int nz1 = block_size.nx1 + 2*(NGHOST);
-    int nz2 = block_size.nx2;
-    if (nz2 > 1) nz2 += 2*(NGHOST);
-    int nz3 = block_size.nx3;
-    if (nz3 > 1) nz3 += 2*(NGHOST);
-    for(int k=0; k<nz3; ++k) {
-      for(int j=0; j<nz2; ++j) {
-        for(int i=0; i<nz1; ++i) {
-          pcr->sigma_diff(0,k,j,i) = sigma;
-          pcr->sigma_diff(1,k,j,i) = sigma;
-          pcr->sigma_diff(2,k,j,i) = sigma;
+    int nz2 = block_size.nx2;  if (nz2 > 1) nz2 += 2*(NGHOST);
+    int nz3 = block_size.nx3;  if (nz3 > 1) nz3 += 2*(NGHOST);
+    for (int k=0; k<nz3; ++k)
+      for (int j=0; j<nz2; ++j)
+        for (int i=0; i<nz1; ++i) {
+          pcr->sigma_diff(0,k,j,i) = sigma_par;
+          pcr->sigma_diff(1,k,j,i) = sigma_perp;
+          pcr->sigma_diff(2,k,j,i) = sigma_perp;
         }
-      }
-    }
   }
-  // Add horizontal magnetic field lines, to show streaming and diffusion
-  // along magnetic field ines
+
+  // -------- magnetic field --------
   if (MAGNETIC_FIELDS_ENABLED) {
-    for (int k=ks; k<=ke; ++k) {
-      for (int j=js; j<=je; ++j) {
-        for (int i=is; i<=ie+1; ++i) {
-          pfield->b.x1f(k,j,i) = (direction == 0) ? 1.0 : 0.0;
-        }
-      }
+    Real bx = 1.0, by = 0.0;
+    if (iprob == 3 || iprob == 6) {            // uniform diagonal field, |B|=1
+      bx = 1.0/std::sqrt(2.0);  by = 1.0/std::sqrt(2.0);
     }
-    if (block_size.nx2 > 1) {
+    if (iprob == 7) {
+      // circular field B=(-y/r, x/r) from vector potential Az=-r (discretely div-free)
       for (int k=ks; k<=ke; ++k) {
         for (int j=js; j<=je+1; ++j) {
-          for (int i=is; i<=ie; ++i) {
-            pfield->b.x2f(k,j,i) = (direction == 1) ? 1.0 : 0.0;
+          for (int i=is; i<=ie+1; ++i) {
+            Real xf = pcoord->x1f(i), yf = pcoord->x2f(j);
+            Real az = -std::sqrt(xf*xf + yf*yf);
+            // Bx = dAz/dy ; By = -dAz/dx  (evaluated on the appropriate faces)
+            if (j<=je) {  // x1-face (i-1/2): Bx = (Az(i,j+1)-Az(i,j))/dy
+              Real yf1 = pcoord->x2f(j+1);
+              Real az1 = -std::sqrt(xf*xf + yf1*yf1);
+              if (i<=ie+1)
+                pfield->b.x1f(k,j,i) = (az1 - az)/pcoord->dx2f(j);
+            }
+            if (i<=ie) {  // x2-face (j-1/2): By = -(Az(i+1,j)-Az(i,j))/dx
+              Real xf1 = pcoord->x1f(i+1);
+              Real az1 = -std::sqrt(xf1*xf1 + yf*yf);
+              if (j<=je+1)
+                pfield->b.x2f(k,j,i) = -(az1 - az)/pcoord->dx1f(i);
+            }
           }
         }
       }
-    }
-    if (block_size.nx3 > 1) {
-      for (int k=ks; k<=ke+1; ++k) {
-        for (int j=js; j<=je; ++j) {
-          for (int i=is; i<=ie; ++i) {
-            pfield->b.x3f(k,j,i) = (direction == 2) ? 1.0 : 0.0;
-          }
-        }
+      for (int k=ks; k<=ke+1; ++k)
+        for (int j=js; j<=je; ++j)
+          for (int i=is; i<=ie; ++i)
+            if (block_size.nx3 > 1) pfield->b.x3f(k,j,i) = 0.0;
+    } else {
+      for (int k=ks; k<=ke; ++k)
+        for (int j=js; j<=je; ++j)
+          for (int i=is; i<=ie+1; ++i)
+            pfield->b.x1f(k,j,i) = bx;
+      if (block_size.nx2 > 1) {
+        for (int k=ks; k<=ke; ++k)
+          for (int j=js; j<=je+1; ++j)
+            for (int i=is; i<=ie; ++i)
+              pfield->b.x2f(k,j,i) = by;
+      }
+      if (block_size.nx3 > 1) {
+        for (int k=ks; k<=ke+1; ++k)
+          for (int j=js; j<=je; ++j)
+            for (int i=is; i<=ie; ++i)
+              pfield->b.x3f(k,j,i) = 0.0;
       }
     }
 
-    // set cell centerd magnetic field
-    // Add magnetic energy density to the total energy
     pfield->CalculateCellCenteredField(pfield->b,pfield->bcc,pcoord,is,ie,js,je,ks,ke);
-
-    for(int k=ks; k<=ke; ++k) {
-      for(int j=js; j<=je; ++j) {
-        for(int i=is; i<=ie; ++i) {
-          phydro->u(IEN,k,j,i) +=
-            0.5*(SQR((pfield->bcc(IB1,k,j,i)))
-               + SQR((pfield->bcc(IB2,k,j,i)))
-               + SQR((pfield->bcc(IB3,k,j,i))));
-        }
-      }
+    if (NON_BAROTROPIC_EOS) {
+      for (int k=ks; k<=ke; ++k)
+        for (int j=js; j<=je; ++j)
+          for (int i=is; i<=ie; ++i)
+            phydro->u(IEN,k,j,i) += 0.5*(SQR(pfield->bcc(IB1,k,j,i))
+                                       + SQR(pfield->bcc(IB2,k,j,i))
+                                       + SQR(pfield->bcc(IB3,k,j,i)));
     }
   }
   return;
 }
 
+//======================================================================================
+//! \fn TotalCREnergy : volume-integrated CR energy on this block (for <output> hst)
+//======================================================================================
+Real TotalCREnergy(MeshBlock *pmb, int iout) {
+  Real sum = 0.0;
+  AthenaArray<Real> vol;
+  vol.NewAthenaArray(pmb->ncells1);
+  for (int k=pmb->ks; k<=pmb->ke; ++k) {
+    for (int j=pmb->js; j<=pmb->je; ++j) {
+      pmb->pcoord->CellVolume(k, j, pmb->is, pmb->ie, vol);
+      for (int i=pmb->is; i<=pmb->ie; ++i)
+        sum += pmb->pcr->u_cr(CRE,k,j,i)*vol(i);
+    }
+  }
+  return sum;
+}
+
+//======================================================================================
+//! \fn BottleneckHydroInnerX1 : fix gas to the (static) hot background at inner-x1
+//======================================================================================
+void BottleneckHydroInnerX1(MeshBlock *pmb, Coordinates *pco, AthenaArray<Real> &prim,
+               FaceField &b, Real time, Real dt,
+               int il, int iu, int jl, int ju, int kl, int ku, int ngh) {
+  for (int k=kl; k<=ku; ++k) {
+    for (int j=jl; j<=ju; ++j) {
+      for (int i=1; i<=ngh; ++i) {
+        prim(IDN,k,j,il-i) = CloudRho(pco->x1v(il-i));
+        prim(IVX,k,j,il-i) = vx;
+        prim(IVY,k,j,il-i) = vy;
+        prim(IVZ,k,j,il-i) = vz;
+        if (NON_BAROTROPIC_EOS) prim(IPR,k,j,il-i) = pgas;
+      }
+    }
+  }
+  if (MAGNETIC_FIELDS_ENABLED) {
+    for (int k=kl; k<=ku; ++k)
+      for (int j=jl; j<=ju; ++j)
+        for (int i=1; i<=ngh; ++i) b.x1f(k,j,il-i) = 1.0;
+    if (pmb->block_size.nx2 > 1)
+      for (int k=kl; k<=ku; ++k)
+        for (int j=jl; j<=ju+1; ++j)
+          for (int i=1; i<=ngh; ++i) b.x2f(k,j,il-i) = 0.0;
+    if (pmb->block_size.nx3 > 1)
+      for (int k=kl; k<=ku+1; ++k)
+        for (int j=jl; j<=ju; ++j)
+          for (int i=1; i<=ngh; ++i) b.x3f(k,j,il-i) = 0.0;
+  }
+}
+
+//======================================================================================
+//! \fn BottleneckCRInnerX1 : fixed Ec, reflecting (sign-flipped) Fc at inner-x1
+//======================================================================================
+void BottleneckCRInnerX1(MeshBlock *pmb, Coordinates *pco, CosmicRay *pcr,
+               const AthenaArray<Real> &w, FaceField &b, AthenaArray<Real> &u_cr,
+               Real time, Real dt,
+               int il, int iu, int jl, int ju, int kl, int ku, int ngh) {
+  for (int k=kl; k<=ku; ++k) {
+    for (int j=jl; j<=ju; ++j) {
+      for (int i=1; i<=ngh; ++i) {
+        u_cr(CRE ,k,j,il-i) = ec_left;
+        u_cr(CRF1,k,j,il-i) = -u_cr(CRF1,k,j,il);  // opposite sign of last active zone
+        u_cr(CRF2,k,j,il-i) = 0.0;
+        u_cr(CRF3,k,j,il-i) = 0.0;
+      }
+    }
+  }
+}
+
+//======================================================================================
+//! \fn Diffusion : interaction-coefficient (opacity) + streaming-velocity update
+//  \brief sigma_diff(0)=parallel-to-B, sigma_diff(1,2)=perpendicular; streaming terms
+//         (v_adv, sigma_adv, b_angle) follow Jiang & Oh Eqs. (10),(17).
+//======================================================================================
 void Diffusion(MeshBlock *pmb, AthenaArray<Real> &u_cr,
                AthenaArray<Real> &prim, AthenaArray<Real> &bcc) {
-  // set the default opacity to be a large value in the default hydro case
   CosmicRay *pcr=pmb->pcr;
   int kl=pmb->ks, ku=pmb->ke;
   int jl=pmb->js, ju=pmb->je;
   int il=pmb->is-1, iu=pmb->ie+1;
-  if (pmb->block_size.nx2 > 1) {
-    jl -= 1;
-    ju += 1;
-  }
-  if (pmb->block_size.nx3 > 1) {
-    kl -= 1;
-    ku += 1;
-  }
+  if (pmb->block_size.nx2 > 1) { jl -= 1; ju += 1; }
+  if (pmb->block_size.nx3 > 1) { kl -= 1; ku += 1; }
 
-  for(int k=kl; k<=ku; ++k) {
-    for(int j=jl; j<=ju; ++j) {
+  for (int k=kl; k<=ku; ++k) {
+    for (int j=jl; j<=ju; ++j) {
 #pragma omp simd
-      for(int i=il; i<=iu; ++i) {
-        pcr->sigma_diff(0,k,j,i) = sigma;
-        pcr->sigma_diff(1,k,j,i) = sigma;
-        pcr->sigma_diff(2,k,j,i) = sigma;
+      for (int i=il; i<=iu; ++i) {
+        pcr->sigma_diff(0,k,j,i) = sigma_par;
+        pcr->sigma_diff(1,k,j,i) = sigma_perp;
+        pcr->sigma_diff(2,k,j,i) = sigma_perp;
       }
     }
   }
 
   Real invlim=1.0/pcr->vmax;
 
-  // The information stored in the array
-  // b_angle is
-  // b_angle[0]=sin_theta_b
-  // b_angle[1]=cos_theta_b
-  // b_angle[2]=sin_phi_b
-  // b_angle[3]=cos_phi_b
-
   if (MAGNETIC_FIELDS_ENABLED) {
     // First, calculate B_dot_grad_Pc
-    for(int k=kl; k<=ku; ++k) {
-      for(int j=jl; j<=ju; ++j) {
-        // x component
+    for (int k=kl; k<=ku; ++k) {
+      for (int j=jl; j<=ju; ++j) {
         pmb->pcoord->CenterWidth1(k,j,il-1,iu+1,pcr->cwidth);
-        for(int i=il; i<=iu; ++i) {
-          Real distance = 0.5*(pcr->cwidth(i-1) + pcr->cwidth(i+1))
-                          + pcr->cwidth(i);
+        for (int i=il; i<=iu; ++i) {
+          Real distance = 0.5*(pcr->cwidth(i-1) + pcr->cwidth(i+1)) + pcr->cwidth(i);
           Real dprdx=(u_cr(CRE,k,j,i+1) - u_cr(CRE,k,j,i-1))/3.0;
           dprdx /= distance;
           pcr->b_grad_pc(k,j,i) = bcc(IB1,k,j,i) * dprdx;
         }
-        // y component
         pmb->pcoord->CenterWidth2(k,j-1,il,iu,pcr->cwidth1);
         pmb->pcoord->CenterWidth2(k,j,il,iu,pcr->cwidth);
         pmb->pcoord->CenterWidth2(k,j+1,il,iu,pcr->cwidth2);
-        for(int i=il; i<=iu; ++i) {
-          Real distance = 0.5*(pcr->cwidth1(i) + pcr->cwidth2(i))
-                         + pcr->cwidth(i);
+        for (int i=il; i<=iu; ++i) {
+          Real distance = 0.5*(pcr->cwidth1(i) + pcr->cwidth2(i)) + pcr->cwidth(i);
           Real dprdy=(u_cr(CRE,k,j+1,i) - u_cr(CRE,k,j-1,i))/3.0;
           dprdy /= distance;
           pcr->b_grad_pc(k,j,i) += bcc(IB2,k,j,i) * dprdy;
         }
-        // z component
         pmb->pcoord->CenterWidth3(k-1,j,il,iu,pcr->cwidth1);
         pmb->pcoord->CenterWidth3(k,j,il,iu,pcr->cwidth);
         pmb->pcoord->CenterWidth3(k+1,j,il,iu,pcr->cwidth2);
-
-        for(int i=il; i<=iu; ++i) {
-          Real distance = 0.5*(pcr->cwidth1(i) + pcr->cwidth2(i))
-                          + pcr->cwidth(i);
+        for (int i=il; i<=iu; ++i) {
+          Real distance = 0.5*(pcr->cwidth1(i) + pcr->cwidth2(i)) + pcr->cwidth(i);
           Real dprdz=(u_cr(CRE,k+1,j,i) - u_cr(CRE,k-1,j,i))/3.0;
           dprdz /= distance;
           pcr->b_grad_pc(k,j,i) += bcc(IB3,k,j,i) * dprdz;
         }
 
-        // now calculate the streaming velocity
-        // streaming velocity is calculated with respect to the current coordinate
-        //  system
-        // diffusion coefficient is calculated with respect to B direction
-        for(int i=il; i<=iu; ++i) {
-          Real pb= bcc(IB1,k,j,i)*bcc(IB1,k,j,i)
-                  +bcc(IB2,k,j,i)*bcc(IB2,k,j,i)
+        // streaming velocity (down the Pc gradient, along B) and sigma_adv (Eq. 17)
+        for (int i=il; i<=iu; ++i) {
+          Real pb= bcc(IB1,k,j,i)*bcc(IB1,k,j,i) + bcc(IB2,k,j,i)*bcc(IB2,k,j,i)
                   +bcc(IB3,k,j,i)*bcc(IB3,k,j,i);
           Real inv_sqrt_rho = 1.0/std::sqrt(prim(IDN,k,j,i));
           Real va1 = bcc(IB1,k,j,i)*inv_sqrt_rho;
           Real va2 = bcc(IB2,k,j,i)*inv_sqrt_rho;
           Real va3 = bcc(IB3,k,j,i)*inv_sqrt_rho;
-
           Real va = std::sqrt(pb/prim(IDN,k,j,i));
 
           Real dpc_sign = 0.0;
@@ -356,7 +453,6 @@ void Diffusion(MeshBlock *pmb, AthenaArray<Real> &u_cr,
           pcr->v_adv(1,k,j,i) = -va2 * dpc_sign;
           pcr->v_adv(2,k,j,i) = -va3 * dpc_sign;
 
-          // now the diffusion coefficient
           if (va < TINY_NUMBER) {
             pcr->sigma_adv(0,k,j,i) = pcr->max_opacity;
           } else {
@@ -364,13 +460,11 @@ void Diffusion(MeshBlock *pmb, AthenaArray<Real> &u_cr,
                           /(std::sqrt(pb)* va * (1.0 + 1.0/3.0)
                                     * invlim * u_cr(CRE,k,j,i));
           }
-
           pcr->sigma_adv(1,k,j,i) = pcr->max_opacity;
           pcr->sigma_adv(2,k,j,i) = pcr->max_opacity;
 
-          // Now calculate the angles of B
           Real bxby = std::sqrt(bcc(IB1,k,j,i)*bcc(IB1,k,j,i) +
-                           bcc(IB2,k,j,i)*bcc(IB2,k,j,i));
+                                bcc(IB2,k,j,i)*bcc(IB2,k,j,i));
           Real btot = std::sqrt(pb);
           if (btot > TINY_NUMBER) {
             pcr->b_angle(0,k,j,i) = bxby/btot;
@@ -390,37 +484,18 @@ void Diffusion(MeshBlock *pmb, AthenaArray<Real> &u_cr,
       }
     }
   } else {
-  for(int k=kl; k<=ku; ++k) {
-    for(int j=jl; j<=ju; ++j) {
-      // x component
-      pmb->pcoord->CenterWidth1(k,j,il-1,iu+1,pcr->cwidth);
-      for(int i=il; i<=iu; ++i) {
-         Real distance = 0.5*(pcr->cwidth(i-1) + pcr->cwidth(i+1))
-                        + pcr->cwidth(i);
-         Real grad_pr=(u_cr(CRE,k,j,i+1) - u_cr(CRE,k,j,i-1))/3.0;
-         grad_pr /= distance;
-         Real va = 0.0;
-         if (va < TINY_NUMBER) {
-           pcr->sigma_adv(0,k,j,i) = pcr->max_opacity;
-           pcr->v_adv(0,k,j,i) = 0.0;
-         } else {
-           Real sigma2 = std::abs(grad_pr)/(va * (1.0 + 1.0/3.0)
-                             * invlim * u_cr(CRE,k,j,i));
-           if (std::abs(grad_pr) < TINY_NUMBER) {
-             pcr->sigma_adv(0,k,j,i) = 0.0;
-             pcr->v_adv(0,k,j,i) = 0.0;
-           } else {
-             pcr->sigma_adv(0,k,j,i) = sigma2;
-             pcr->v_adv(0,k,j,i) = -va * grad_pr/std::abs(grad_pr);
-           }
+    for (int k=kl; k<=ku; ++k) {
+      for (int j=jl; j<=ju; ++j) {
+        pmb->pcoord->CenterWidth1(k,j,il-1,iu+1,pcr->cwidth);
+        for (int i=il; i<=iu; ++i) {
+          pcr->sigma_adv(0,k,j,i) = pcr->max_opacity;
+          pcr->sigma_adv(1,k,j,i) = pcr->max_opacity;
+          pcr->sigma_adv(2,k,j,i) = pcr->max_opacity;
+          pcr->v_adv(0,k,j,i) = 0.0;
+          pcr->v_adv(1,k,j,i) = 0.0;
+          pcr->v_adv(2,k,j,i) = 0.0;
         }
-        pcr->sigma_adv(1,k,j,i) = pcr->max_opacity;
-        pcr->sigma_adv(2,k,j,i) = pcr->max_opacity;
-
-        pcr->v_adv(1,k,j,i) = 0.0;
-        pcr->v_adv(2,k,j,i) = 0.0;
       }
     }
-  }
   }
 }
