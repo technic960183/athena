@@ -1,7 +1,7 @@
 <comment>
 problem   = Jiang & Oh 2018, 4.1.5b - anisotropic diffusion along circular B field (analytic Eq. 28)
 configure = --prob=cr_diffusion -cr -b -omp -hdf5
-note      = sigma(par)=100 -> sigma'_par=1; sigma_perp=1.e8 -> sigma'_perp=1.e6 (vmax=100)
+note      = sigma(par)=100 -> sigma'_par=1; sigma_perp=1.e8 -> sigma'_perp=1.e6 (vmax=100); rho0=1e8 keeps gas static (hoop stress)
 
 <job>
 problem_id = crring
@@ -55,4 +55,5 @@ iprob      = 7
 sigma      = 100.0
 sigma_perp = 1.e8
 pgas       = 1.0
+rho0       = 1.e8    # inert gas emulating the paper's fixed MHD (circular B has unbalanced hoop stress)
 dump_interval = 0.05

@@ -65,6 +65,9 @@ static Real sigma_par   = 1.e3;   // interaction coeff parallel to B  (= vmax*si
 static Real sigma_perp  = 1.e3;   // interaction coeff perpendicular to B
 static Real vx = 0.0, vy = 0.0, vz = 0.0;  // background flow velocity
 static Real pgas = 1.0;           // (uniform) gas pressure
+static Real rho0 = 1.0;           // (uniform) gas density; set huge (e.g. 1e8) to emulate the
+                                  // paper's "MHD variables fixed" when B exerts a net force
+                                  // (iprob=7 ring: circular B has an unbalanced hoop stress)
 // bottleneck (iprob=4)
 static Real rho_c = 1.0, rho_h = 0.1, x0_cloud = 200.0, dx_cloud = 25.0;
 static Real ec_left = 3.0;        // fixed Ec at the inner-x1 (left) boundary
@@ -98,6 +101,7 @@ void Mesh::InitUserMeshData(ParameterInput *pin) {
   vy         = pin->GetOrAddReal("problem", "vy", 0.0);
   vz         = pin->GetOrAddReal("problem", "vz", 0.0);
   pgas       = pin->GetOrAddReal("problem", "pgas", 1.0);
+  rho0       = pin->GetOrAddReal("problem", "rho0", 1.0);
   rho_c      = pin->GetOrAddReal("problem", "rho_c", 1.0);
   rho_h      = pin->GetOrAddReal("problem", "rho_h", 0.1);
   x0_cloud   = pin->GetOrAddReal("problem", "x0_cloud", 200.0);
@@ -234,7 +238,7 @@ void MeshBlock::ProblemGenerator(ParameterInput *pin) {
         }
 
         // -------- gas variables --------
-        Real rho = 1.0;
+        Real rho = rho0;
         if (iprob == 4) rho = CloudRho(x1);
         phydro->u(IDN,k,j,i) = rho;
         phydro->u(IM1,k,j,i) = rho*vx;
