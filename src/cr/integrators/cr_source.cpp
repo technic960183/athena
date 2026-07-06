@@ -172,6 +172,11 @@ void CRIntegrator::AddSourceTerms(MeshBlock *pmb, const Real dt, AthenaArray<Rea
                       - coef_14 * rhs4/coef_44;
         new_ec /= e_coef;
 
+        // ec_src_flag=0 drops the CR energy source term so that the
+        // conservative system dEc/dt = -div(Fc) (Equation 19 of Jiang & Oh
+        // 2018) is solved; the flux equation keeps its full source term
+        if (pcr->ec_src_flag == 0) new_ec = rhs1;
+
         Real newfr1 = (rhs2 - coef_21 * new_ec)/coef_22;
         Real newfr2 = (rhs3 - coef_31 * new_ec)/coef_33;
         Real newfr3 = (rhs4 - coef_41 * new_ec)/coef_44;
@@ -182,7 +187,7 @@ void CRIntegrator::AddSourceTerms(MeshBlock *pmb, const Real dt, AthenaArray<Rea
          // Apply rotation of the vectors
           InvRotateVec(sint_b[i],cost_b[i],sinp_b[i],cosp_b[i],
                                          newfr1,newfr2,newfr3);
-          new_ec += dt * ec_source_(k,j,i);
+          if (pcr->ec_src_flag > 0) new_ec += dt * ec_source_(k,j,i);
         }
 
          // Add the energy source term

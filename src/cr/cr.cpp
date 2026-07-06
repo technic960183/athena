@@ -251,6 +251,7 @@ CosmicRay::CosmicRay(MeshBlock *pmb, ParameterInput *pin):
   max_opacity = pin->GetOrAddReal("cr", "max_opacity", BIG_NUMBER);
   stream_flag = pin->GetOrAddInteger("cr", "vs_flag", 1);
   src_flag = pin->GetOrAddInteger("cr", "src_flag", 1);
+  ec_src_flag = pin->GetOrAddInteger("cr", "ec_src_flag", 1);
 
   int nc1 = pmb->ncells1, nc2 = pmb->ncells2, nc3 = pmb->ncells3;
   b_grad_pc.NewAthenaArray(nc3, nc2, nc1);

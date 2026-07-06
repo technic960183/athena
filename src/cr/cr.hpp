@@ -71,6 +71,9 @@ class CosmicRay {
 
   int stream_flag; // flag to include streaming or not
   int src_flag;    // flag to include CR source term or not
+  int ec_src_flag; // flag to include the CR energy source term; 0 solves the
+                   // conservative system dEc/dt = -div(Fc) (Equation 19 of
+                   // Jiang & Oh 2018) as in their streaming test problems
 
  private:
   CRSrcTermFunc UserSourceTerm_;
