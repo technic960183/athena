@@ -71,6 +71,13 @@ static Real rho0 = 1.0;           // (uniform) gas density; set huge (e.g. 1e8) 
 // bottleneck (iprob=4)
 static Real rho_c = 1.0, rho_h = 0.1, x0_cloud = 200.0, dx_cloud = 25.0;
 static Real ec_left = 3.0;        // fixed Ec at the inner-x1 (left) boundary
+// gradient-preserving CR outflow BC (optional, <problem>/grad_outflow=1; default 0 = public
+// Athena copy-BC).  When on, the CR ghost Ec is linearly extrapolated from the last two active
+// cells (positive-clamped) and Fc is copied, so the boundary Pc gradient (and hence the streaming
+// advection speed) keeps full strength through the outflow face instead of being halved by the
+// copy BC -> the triangular test tracks the Jiang & Oh (2018) analytic slope to x=+/-1 (Fig. 3).
+static int  grad_outflow = 0;
+static const Real CR_EC_TINY = 1.e-30;   // positive floor for the extrapolated ghost Ec
 
 void Diffusion(MeshBlock *pmb, AthenaArray<Real> &u_cr,
                AthenaArray<Real> &prim, AthenaArray<Real> &bcc);
@@ -78,6 +85,22 @@ void BottleneckHydroInnerX1(MeshBlock *pmb, Coordinates *pco, AthenaArray<Real> 
                FaceField &b, Real time, Real dt,
                int il, int iu, int jl, int ju, int kl, int ku, int ngh);
 void BottleneckCRInnerX1(MeshBlock *pmb, Coordinates *pco, CosmicRay *pcr,
+               const AthenaArray<Real> &w, FaceField &b, AthenaArray<Real> &u_cr,
+               Real time, Real dt,
+               int il, int iu, int jl, int ju, int kl, int ku, int ngh);
+// gradient-preserving outflow (both x1 faces): outflow copy for gas + face B (hydro), and
+// extrapolate-Ec / copy-Fc for the CR subsystem (CR)
+void GradOutflowHydroInnerX1(MeshBlock *pmb, Coordinates *pco, AthenaArray<Real> &prim,
+               FaceField &b, Real time, Real dt,
+               int il, int iu, int jl, int ju, int kl, int ku, int ngh);
+void GradOutflowHydroOuterX1(MeshBlock *pmb, Coordinates *pco, AthenaArray<Real> &prim,
+               FaceField &b, Real time, Real dt,
+               int il, int iu, int jl, int ju, int kl, int ku, int ngh);
+void GradOutflowCRInnerX1(MeshBlock *pmb, Coordinates *pco, CosmicRay *pcr,
+               const AthenaArray<Real> &w, FaceField &b, AthenaArray<Real> &u_cr,
+               Real time, Real dt,
+               int il, int iu, int jl, int ju, int kl, int ku, int ngh);
+void GradOutflowCROuterX1(MeshBlock *pmb, Coordinates *pco, CosmicRay *pcr,
                const AthenaArray<Real> &w, FaceField &b, AthenaArray<Real> &u_cr,
                Real time, Real dt,
                int il, int iu, int jl, int ju, int kl, int ku, int ngh);
@@ -107,9 +130,16 @@ void Mesh::InitUserMeshData(ParameterInput *pin) {
   x0_cloud   = pin->GetOrAddReal("problem", "x0_cloud", 200.0);
   dx_cloud   = pin->GetOrAddReal("problem", "dx_cloud", 25.0);
   ec_left    = pin->GetOrAddReal("problem", "ec_left", 3.0);
+  grad_outflow = pin->GetOrAddInteger("problem", "grad_outflow", 0);
   if (iprob == 4) {  // bottleneck: fixed-Ec / reflecting-Fc inner-x1 boundary
     EnrollUserBoundaryFunction(BoundaryFace::inner_x1, BottleneckHydroInnerX1);
     EnrollUserCRBoundaryFunction(BoundaryFace::inner_x1, BottleneckCRInnerX1);
+  }
+  if (grad_outflow) {  // gradient-preserving CR outflow on BOTH x1 faces (streaming tests)
+    EnrollUserBoundaryFunction(BoundaryFace::inner_x1, GradOutflowHydroInnerX1);
+    EnrollUserBoundaryFunction(BoundaryFace::outer_x1, GradOutflowHydroOuterX1);
+    EnrollUserCRBoundaryFunction(BoundaryFace::inner_x1, GradOutflowCRInnerX1);
+    EnrollUserCRBoundaryFunction(BoundaryFace::outer_x1, GradOutflowCROuterX1);
   }
   if (iprob == 8) {  // CR-driven waves: track total CR energy for energy-exchange plot
     AllocateUserHistoryOutput(1);
@@ -422,6 +452,92 @@ void BottleneckCRInnerX1(MeshBlock *pmb, Coordinates *pco, CosmicRay *pcr,
         u_cr(CRF1,k,j,il-i) = -u_cr(CRF1,k,j,il);  // opposite sign of last active zone
         u_cr(CRF2,k,j,il-i) = 0.0;
         u_cr(CRF3,k,j,il-i) = 0.0;
+      }
+    }
+  }
+}
+
+//======================================================================================
+//! \fn GradOutflowHydroInnerX1 / OuterX1 : plain outflow copy of gas + face B (inner/outer x1)
+//  \brief identical to the built-in OUTFLOW BC (outflow_cc.cpp + outflow_fc.cpp); provided so the
+//         CR subsystem can use a user CR BC while the gas keeps standard outflow behavior.
+//======================================================================================
+void GradOutflowHydroInnerX1(MeshBlock *pmb, Coordinates *pco, AthenaArray<Real> &prim,
+               FaceField &b, Real time, Real dt,
+               int il, int iu, int jl, int ju, int kl, int ku, int ngh) {
+  for (int n=0; n<(NHYDRO); ++n)
+    for (int k=kl; k<=ku; ++k)
+      for (int j=jl; j<=ju; ++j)
+        for (int i=1; i<=ngh; ++i) prim(n,k,j,il-i) = prim(n,k,j,il);
+  if (MAGNETIC_FIELDS_ENABLED) {
+    for (int k=kl; k<=ku; ++k)
+      for (int j=jl; j<=ju; ++j)
+        for (int i=1; i<=ngh; ++i) b.x1f(k,j,(il-i)) = b.x1f(k,j,il);
+    for (int k=kl; k<=ku; ++k)
+      for (int j=jl; j<=ju+1; ++j)
+        for (int i=1; i<=ngh; ++i) b.x2f(k,j,(il-i)) = b.x2f(k,j,il);
+    for (int k=kl; k<=ku+1; ++k)
+      for (int j=jl; j<=ju; ++j)
+        for (int i=1; i<=ngh; ++i) b.x3f(k,j,(il-i)) = b.x3f(k,j,il);
+  }
+}
+
+void GradOutflowHydroOuterX1(MeshBlock *pmb, Coordinates *pco, AthenaArray<Real> &prim,
+               FaceField &b, Real time, Real dt,
+               int il, int iu, int jl, int ju, int kl, int ku, int ngh) {
+  for (int n=0; n<(NHYDRO); ++n)
+    for (int k=kl; k<=ku; ++k)
+      for (int j=jl; j<=ju; ++j)
+        for (int i=1; i<=ngh; ++i) prim(n,k,j,iu+i) = prim(n,k,j,iu);
+  if (MAGNETIC_FIELDS_ENABLED) {
+    for (int k=kl; k<=ku; ++k)
+      for (int j=jl; j<=ju; ++j)
+        for (int i=1; i<=ngh; ++i) b.x1f(k,j,(iu+i+1)) = b.x1f(k,j,(iu+1));
+    for (int k=kl; k<=ku; ++k)
+      for (int j=jl; j<=ju+1; ++j)
+        for (int i=1; i<=ngh; ++i) b.x2f(k,j,(iu+i)) = b.x2f(k,j,iu);
+    for (int k=kl; k<=ku+1; ++k)
+      for (int j=jl; j<=ju; ++j)
+        for (int i=1; i<=ngh; ++i) b.x3f(k,j,(iu+i)) = b.x3f(k,j,iu);
+  }
+}
+
+//======================================================================================
+//! \fn GradOutflowCRInnerX1 / OuterX1 : gradient-preserving CR outflow (inner/outer x1)
+//  \brief Ec_ghost(n) = max(Ec_last + n*(Ec_last - Ec_lastm1), TINY)  [linear extrapolation of the
+//         interior slope along the face normal, positive-clamped];  Fc_ghost = Fc_last  [plain copy].
+//         Keeps the boundary b.grad(Pc) at full interior strength so streaming (v_adv, sigma_adv)
+//         does not collapse at the outflow face (Jiang & Oh 2018 Fig. 3).
+//======================================================================================
+void GradOutflowCRInnerX1(MeshBlock *pmb, Coordinates *pco, CosmicRay *pcr,
+               const AthenaArray<Real> &w, FaceField &b, AthenaArray<Real> &u_cr,
+               Real time, Real dt,
+               int il, int iu, int jl, int ju, int kl, int ku, int ngh) {
+  for (int k=kl; k<=ku; ++k) {
+    for (int j=jl; j<=ju; ++j) {
+      Real slope = u_cr(CRE,k,j,il) - u_cr(CRE,k,j,il+1);   // outward interior slope
+      for (int i=1; i<=ngh; ++i) {
+        u_cr(CRE ,k,j,il-i) = std::max(u_cr(CRE,k,j,il) + i*slope, CR_EC_TINY);
+        u_cr(CRF1,k,j,il-i) = u_cr(CRF1,k,j,il);
+        u_cr(CRF2,k,j,il-i) = u_cr(CRF2,k,j,il);
+        u_cr(CRF3,k,j,il-i) = u_cr(CRF3,k,j,il);
+      }
+    }
+  }
+}
+
+void GradOutflowCROuterX1(MeshBlock *pmb, Coordinates *pco, CosmicRay *pcr,
+               const AthenaArray<Real> &w, FaceField &b, AthenaArray<Real> &u_cr,
+               Real time, Real dt,
+               int il, int iu, int jl, int ju, int kl, int ku, int ngh) {
+  for (int k=kl; k<=ku; ++k) {
+    for (int j=jl; j<=ju; ++j) {
+      Real slope = u_cr(CRE,k,j,iu) - u_cr(CRE,k,j,iu-1);   // outward interior slope
+      for (int i=1; i<=ngh; ++i) {
+        u_cr(CRE ,k,j,iu+i) = std::max(u_cr(CRE,k,j,iu) + i*slope, CR_EC_TINY);
+        u_cr(CRF1,k,j,iu+i) = u_cr(CRF1,k,j,iu);
+        u_cr(CRF2,k,j,iu+i) = u_cr(CRF2,k,j,iu);
+        u_cr(CRF3,k,j,iu+i) = u_cr(CRF3,k,j,iu);
       }
     }
   }
