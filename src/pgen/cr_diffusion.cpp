@@ -192,6 +192,47 @@ void MeshBlock::ProblemGenerator(ParameterInput *pin) {
         Real x2 = pcoord->x2v(j);
         Real r2 = x1*x1 + x2*x2;
 
+        // ===== iprob 9: CR-modified linear sound wave, CR locked to the gas =====
+        // Port of the GAMER classic CR_SoundWave test to probe two-moment stability
+        // with BOTH streaming and diffusion OFF (run with vs_flag=0, src_flag=1, and
+        // sigma huge so kappa=vmax/(3*sigma)~0).  gamma_cr=4/3; the wave speed
+        // cs^2 = gamma*Pg0 + gamma_cr*Pcr0 = 3 with Rho0=Pg0=Pcr0=1, amplitude 1e-6.
+        // 1D (B along x) when nx2==1; 2D diagonal (B=(1,1,0)/sqrt2, wave & v along
+        // the diagonal, matching GAMER's oblique-B soundwave) when nx2>1.
+        if (iprob == 9) {
+          const Real Rho0=1.0, Pg0=1.0, Pcr0=1.0, Delta=1.0e-6, gcr=4.0/3.0;
+          Real cs    = std::sqrt(gamma*Pg0 + gcr*Pcr0);
+          Real dcs   = Delta/cs;
+          Real Lx    = pmy_mesh->mesh_size.x1max - pmy_mesh->mesh_size.x1min;
+          // sw_diag=1 (default in 2D): diagonal oblique B; sw_diag=0: grid-aligned B||x
+          bool diag  = (block_size.nx2 > 1) &&
+                       (pin->GetOrAddInteger("problem","sw_diag",1) != 0);
+          Real wv, v1, v2;
+          if (!diag) {                          // 1D wave along x
+            wv = std::sin(2.0*pi*x1/Lx);
+            v1 = Delta*wv;  v2 = 0.0;
+          } else {                              // 2D diagonal wave, v parallel to B
+            wv = std::sin(2.0*pi*(x1+x2)/Lx);
+            v1 = Delta*wv/std::sqrt(2.0);  v2 = v1;
+          }
+          Real rho9  = (1.0 + dcs*wv)*Rho0;
+          Real pg    = (1.0 + dcs*wv*gamma)*Pg0;
+          Real ec9   = (1.0 + dcs*wv*gcr)*Pcr0/(gcr-1.0);  // Ec = 3*Pcr
+          phydro->u(IDN,k,j,i) = rho9;
+          phydro->u(IM1,k,j,i) = rho9*v1;
+          phydro->u(IM2,k,j,i) = rho9*v2;
+          phydro->u(IM3,k,j,i) = 0.0;
+          if (NON_BAROTROPIC_EOS)
+            phydro->u(IEN,k,j,i) = 0.5*rho9*(v1*v1+v2*v2) + pg/(gamma-1.0);
+          if (CR_ENABLED) {
+            pcr->u_cr(CRE,k,j,i)  = ec9;
+            pcr->u_cr(CRF1,k,j,i) = 0.0;   // relax from zero flux (locked CR)
+            pcr->u_cr(CRF2,k,j,i) = 0.0;
+            pcr->u_cr(CRF3,k,j,i) = 0.0;
+          }
+          continue;
+        }
+
         // -------- gas variables --------
         Real rho = 1.0;
         if (iprob == 4) rho = CloudRho(x1);
@@ -249,6 +290,10 @@ void MeshBlock::ProblemGenerator(ParameterInput *pin) {
   if (MAGNETIC_FIELDS_ENABLED) {
     Real bx = 1.0, by = 0.0;
     if (iprob == 3 || iprob == 6) {            // uniform diagonal field, |B|=1
+      bx = 1.0/std::sqrt(2.0);  by = 1.0/std::sqrt(2.0);
+    }
+    if (iprob == 9 && block_size.nx2 > 1 &&
+        pin->GetOrAddInteger("problem","sw_diag",1) != 0) {  // diagonal B || wave
       bx = 1.0/std::sqrt(2.0);  by = 1.0/std::sqrt(2.0);
     }
     if (iprob == 7) {
