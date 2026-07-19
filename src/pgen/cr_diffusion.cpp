@@ -25,6 +25,10 @@
 //    6 : 4.1.5a 2D anisotropic diffusion along a diagonal B field
 //    7 : 4.1.5b 2D anisotropic diffusion along circular B field (analytic Eq. 28)
 //    8 : 4.2.1  1D CR-driven waves, mixed streaming + diffusion (full coupling)
+//    9 : GAMER classic CR_SoundWave port (see the iprob==9 block in ProblemGenerator)
+//   10 : 4.2.2  colliding-flow CR-modified shock (fixed-IC x1 BCs; <problem>/ec0=1/50/200,
+//               vx = collision half-speed; initial Fc = (4/3) v Ec / vmax REDUCED flux)
+//   11 : 4.2.3  2D CR-driven blast wave (Ec=100 inside r<0.02, 0.1 outside; B||x)
 //
 //  IMPORTANT (sigma convention, verified empirically):
 //    The input interaction coefficient maps to the parallel diffusion coefficient as
@@ -77,6 +81,10 @@ static Real ec_left = 3.0;        // fixed Ec at the inner-x1 (left) boundary
 // advection speed) keeps full strength through the outflow face instead of being halved by the
 // copy BC -> the triangular test tracks the Jiang & Oh (2018) analytic slope to x=+/-1 (Fig. 3).
 static int  grad_outflow = 0;
+// colliding-flow CR-modified shock (iprob=10) and CR blast (iprob=11)
+static Real ec0_shock = 1.0;    // uniform initial Ec (paper Fig 11: 1, 50, 200)
+static int  fc_init   = 1;      // 1 = advective initial flux (4/3) v Ec / vmax, 0 = zero
+static Real vmax_cr   = 100.0;  // <cr>/vmax, needed because u_cr(CRF*) is the REDUCED flux Fc/Vm
 static const Real CR_EC_TINY = 1.e-30;   // positive floor for the extrapolated ghost Ec
 
 void Diffusion(MeshBlock *pmb, AthenaArray<Real> &u_cr,
@@ -85,6 +93,22 @@ void BottleneckHydroInnerX1(MeshBlock *pmb, Coordinates *pco, AthenaArray<Real> 
                FaceField &b, Real time, Real dt,
                int il, int iu, int jl, int ju, int kl, int ku, int ngh);
 void BottleneckCRInnerX1(MeshBlock *pmb, Coordinates *pco, CosmicRay *pcr,
+               const AthenaArray<Real> &w, FaceField &b, AthenaArray<Real> &u_cr,
+               Real time, Real dt,
+               int il, int iu, int jl, int ju, int kl, int ku, int ngh);
+// colliding-flow shock (iprob=10): ghost zones fixed to the initial condition on BOTH
+// x1 faces (rho=rho0, v=+/-vx, P=pgas, B||x; Ec=ec0, Fc=(4/3) v Ec / vmax reduced)
+void ShockHydroInnerX1(MeshBlock *pmb, Coordinates *pco, AthenaArray<Real> &prim,
+               FaceField &b, Real time, Real dt,
+               int il, int iu, int jl, int ju, int kl, int ku, int ngh);
+void ShockHydroOuterX1(MeshBlock *pmb, Coordinates *pco, AthenaArray<Real> &prim,
+               FaceField &b, Real time, Real dt,
+               int il, int iu, int jl, int ju, int kl, int ku, int ngh);
+void ShockCRInnerX1(MeshBlock *pmb, Coordinates *pco, CosmicRay *pcr,
+               const AthenaArray<Real> &w, FaceField &b, AthenaArray<Real> &u_cr,
+               Real time, Real dt,
+               int il, int iu, int jl, int ju, int kl, int ku, int ngh);
+void ShockCROuterX1(MeshBlock *pmb, Coordinates *pco, CosmicRay *pcr,
                const AthenaArray<Real> &w, FaceField &b, AthenaArray<Real> &u_cr,
                Real time, Real dt,
                int il, int iu, int jl, int ju, int kl, int ku, int ngh);
@@ -134,6 +158,15 @@ void Mesh::InitUserMeshData(ParameterInput *pin) {
   if (iprob == 4) {  // bottleneck: fixed-Ec / reflecting-Fc inner-x1 boundary
     EnrollUserBoundaryFunction(BoundaryFace::inner_x1, BottleneckHydroInnerX1);
     EnrollUserCRBoundaryFunction(BoundaryFace::inner_x1, BottleneckCRInnerX1);
+  }
+  ec0_shock = pin->GetOrAddReal("problem", "ec0", 1.0);
+  fc_init   = pin->GetOrAddInteger("problem", "fc_init", 1);
+  if (CR_ENABLED) vmax_cr = pin->GetOrAddReal("cr", "vmax", 100.0);
+  if (iprob == 10) {  // colliding-flow shock: ghost zones fixed to the IC on both x1 faces
+    EnrollUserBoundaryFunction(BoundaryFace::inner_x1, ShockHydroInnerX1);
+    EnrollUserBoundaryFunction(BoundaryFace::outer_x1, ShockHydroOuterX1);
+    EnrollUserCRBoundaryFunction(BoundaryFace::inner_x1, ShockCRInnerX1);
+    EnrollUserCRBoundaryFunction(BoundaryFace::outer_x1, ShockCROuterX1);
   }
   if (grad_outflow) {  // gradient-preserving CR outflow on BOTH x1 faces (streaming tests)
     EnrollUserBoundaryFunction(BoundaryFace::inner_x1, GradOutflowHydroInnerX1);
@@ -270,12 +303,14 @@ void MeshBlock::ProblemGenerator(ParameterInput *pin) {
         // -------- gas variables --------
         Real rho = rho0;
         if (iprob == 4) rho = CloudRho(x1);
+        Real vx1 = vx;
+        if (iprob == 10) vx1 = (x1 < 0.0) ? vx : -vx;   // colliding streams (vx = half-speed)
         phydro->u(IDN,k,j,i) = rho;
-        phydro->u(IM1,k,j,i) = rho*vx;
+        phydro->u(IM1,k,j,i) = rho*vx1;
         phydro->u(IM2,k,j,i) = rho*vy;
         phydro->u(IM3,k,j,i) = rho*vz;
         if (NON_BAROTROPIC_EOS) {
-          phydro->u(IEN,k,j,i) = 0.5*rho*(vx*vx+vy*vy+vz*vz) + pgas/(gamma-1.0);
+          phydro->u(IEN,k,j,i) = 0.5*rho*(vx1*vx1+vy*vy+vz*vz) + pgas/(gamma-1.0);
         }
 
         // -------- cosmic-ray energy density --------
@@ -294,11 +329,16 @@ void MeshBlock::ProblemGenerator(ParameterInput *pin) {
             break;
           }
           case 8: ec = 20.0 + 10.0*std::sin(pi*x1); break;           // CR-driven waves
+          case 10: ec = ec0_shock; break;                            // colliding-flow shock
+          case 11: ec = (r2 < 4.0e-4) ? 100.0 : 0.1; break;          // CR blast (r<0.02)
           default: ec = std::exp(-40.0*x1*x1);
         }
         if (CR_ENABLED) {
           pcr->u_cr(CRE,k,j,i)  = ec;
-          pcr->u_cr(CRF1,k,j,i) = 0.0;   // relax from zero flux (convention-agnostic)
+          Real fc1 = 0.0;               // relax from zero flux (convention-agnostic)
+          if (iprob == 10 && fc_init != 0)
+            fc1 = (4.0/3.0)*vx1*ec/vmax_cr;   // paper IC Fc=(4/3)vEc, stored REDUCED (/vmax)
+          pcr->u_cr(CRF1,k,j,i) = fc1;
           pcr->u_cr(CRF2,k,j,i) = 0.0;
           pcr->u_cr(CRF3,k,j,i) = 0.0;
         }
@@ -455,6 +495,84 @@ void BottleneckCRInnerX1(MeshBlock *pmb, Coordinates *pco, CosmicRay *pcr,
       }
     }
   }
+}
+
+//======================================================================================
+//! \fn ShockHydroInnerX1/OuterX1, ShockCRInnerX1/OuterX1 (iprob=10, Sec 4.2.2)
+//  \brief ghost zones fixed to the colliding-flow initial condition on both x1 faces:
+//         rho=rho0, v=+vx (inner) / -vx (outer), P=pgas, uniform B||x;
+//         Ec=ec0, Fc1=(4/3) v Ec / vmax (REDUCED flux, matching the IC convention).
+//======================================================================================
+static void ShockHydroGhost(MeshBlock *pmb, AthenaArray<Real> &prim, FaceField &b,
+               Real vsign, int i0, int istep,
+               int jl, int ju, int kl, int ku, int ngh) {
+  for (int k=kl; k<=ku; ++k) {
+    for (int j=jl; j<=ju; ++j) {
+      for (int n=1; n<=ngh; ++n) {
+        int i = i0 + istep*n;
+        prim(IDN,k,j,i) = rho0;
+        prim(IVX,k,j,i) = vsign*vx;
+        prim(IVY,k,j,i) = vy;
+        prim(IVZ,k,j,i) = vz;
+        if (NON_BAROTROPIC_EOS) prim(IPR,k,j,i) = pgas;
+      }
+    }
+  }
+  if (MAGNETIC_FIELDS_ENABLED) {
+    for (int k=kl; k<=ku; ++k)
+      for (int j=jl; j<=ju; ++j)
+        for (int n=1; n<=ngh; ++n) b.x1f(k,j,i0+istep*n + (istep>0 ? 1 : 0)) = 1.0;
+    if (pmb->block_size.nx2 > 1)
+      for (int k=kl; k<=ku; ++k)
+        for (int j=jl; j<=ju+1; ++j)
+          for (int n=1; n<=ngh; ++n) b.x2f(k,j,i0+istep*n) = 0.0;
+    if (pmb->block_size.nx3 > 1)
+      for (int k=kl; k<=ku+1; ++k)
+        for (int j=jl; j<=ju; ++j)
+          for (int n=1; n<=ngh; ++n) b.x3f(k,j,i0+istep*n) = 0.0;
+  }
+}
+
+void ShockHydroInnerX1(MeshBlock *pmb, Coordinates *pco, AthenaArray<Real> &prim,
+               FaceField &b, Real time, Real dt,
+               int il, int iu, int jl, int ju, int kl, int ku, int ngh) {
+  ShockHydroGhost(pmb, prim, b, +1.0, il, -1, jl, ju, kl, ku, ngh);
+}
+
+void ShockHydroOuterX1(MeshBlock *pmb, Coordinates *pco, AthenaArray<Real> &prim,
+               FaceField &b, Real time, Real dt,
+               int il, int iu, int jl, int ju, int kl, int ku, int ngh) {
+  ShockHydroGhost(pmb, prim, b, -1.0, iu, +1, jl, ju, kl, ku, ngh);
+}
+
+static void ShockCRGhost(AthenaArray<Real> &u_cr, Real vsign, int i0, int istep,
+               int jl, int ju, int kl, int ku, int ngh) {
+  Real fc1 = (fc_init != 0) ? (4.0/3.0)*(vsign*vx)*ec0_shock/vmax_cr : 0.0;
+  for (int k=kl; k<=ku; ++k) {
+    for (int j=jl; j<=ju; ++j) {
+      for (int n=1; n<=ngh; ++n) {
+        int i = i0 + istep*n;
+        u_cr(CRE ,k,j,i) = ec0_shock;
+        u_cr(CRF1,k,j,i) = fc1;
+        u_cr(CRF2,k,j,i) = 0.0;
+        u_cr(CRF3,k,j,i) = 0.0;
+      }
+    }
+  }
+}
+
+void ShockCRInnerX1(MeshBlock *pmb, Coordinates *pco, CosmicRay *pcr,
+               const AthenaArray<Real> &w, FaceField &b, AthenaArray<Real> &u_cr,
+               Real time, Real dt,
+               int il, int iu, int jl, int ju, int kl, int ku, int ngh) {
+  ShockCRGhost(u_cr, +1.0, il, -1, jl, ju, kl, ku, ngh);
+}
+
+void ShockCROuterX1(MeshBlock *pmb, Coordinates *pco, CosmicRay *pcr,
+               const AthenaArray<Real> &w, FaceField &b, AthenaArray<Real> &u_cr,
+               Real time, Real dt,
+               int il, int iu, int jl, int ju, int kl, int ku, int ngh) {
+  ShockCRGhost(u_cr, -1.0, iu, +1, jl, ju, kl, ku, ngh);
 }
 
 //======================================================================================
