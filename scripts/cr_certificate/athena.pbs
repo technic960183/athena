@@ -1,0 +1,64 @@
+#!/bin/bash
+#PBS -N athena_cr
+#PBS -q workq
+#PBS -l nodes=1:ppn=32
+#PBS -l walltime=12:00:00
+#PBS -o /dev/null
+#PBS -e /dev/null
+# Run the Athena++ cosmic-ray runs on one node (run build.sh first).
+#   smoke test (5 steps each):  qsub -v MODE=smoke athena.pbs
+#   production:                 qsub athena.pbs
+#   only some runs:             qsub -v RUNS="ring wave" athena.pbs
+# Optional variables: ROOT (output root), REPO (this repository).
+# Outputs: $ROOT/<data|smoke>/<run>/, logs in $ROOT/logs/.  A run directory is emptied first.
+
+REPO=${REPO:-/work1/ymhsu/athena}
+ROOT=${ROOT:-/work1/ymhsu/gamer-fork-ymhsu/bin/cr_certificate_runs/athena}
+HDF5_PATH=${HDF5_PATH:-/software/hdf5/1.10.6-intel-2023.1.0}
+MODE=${MODE:-data}
+INPUTS=$REPO/inputs/cosmic_ray/jiang_oh
+EXE=$ROOT/build/bin/athena
+
+mkdir -p "$ROOT/logs" "$ROOT/$MODE"
+# PBS output staging does not work on this cluster
+exec > "$ROOT/logs/$MODE.${PBS_JOBID:-nojob}.log" 2>&1
+
+if [[ -z ${PBS_JOBID:-} ]]; then echo "submit with qsub; never run on the login node"; exit 1; fi
+type module >/dev/null 2>&1 || . /etc/profile.d/modules.sh
+module load intel/oneapi-2023.1.0 hdf5/1.10.6-intel-2023.1.0
+export LD_LIBRARY_PATH=$HDF5_PATH/lib:$LD_LIBRARY_PATH
+
+ONE_D="gauss_vm50 gauss_vm100 gauss_vm200 tri_N64 tri_N128 tri_N256 tri_N512 tri_N1024 tri_ecsrc
+       diff_static diff_moving bottleneck wave shock_ec1 shock_ec50 shock_ec200"
+TWO_D="ring stream_diag diff_diag blast_diff blast_stream"
+selected() { [[ -z ${RUNS:-} || " $RUNS " == *" $1 "* ]]; }
+
+run() {   # run <name>
+   local name=$1 input=$INPUTS/athinput.$1 dir=$ROOT/$MODE/$1 t0=$SECONDS rc
+   local -a over=()
+   if [[ $MODE == smoke ]]; then
+      over=(time/nlim=5 time/ncycle_out=1 output1/dcycle=5)
+      grep -q '^<output2>' "$input" && over+=(output2/dcycle=5)
+   fi
+   rm -rf "$dir"; mkdir -p "$dir"
+   cp "$input" "$dir/"
+   "$EXE" -i "$input" -d "$dir" "${over[@]}" > "$ROOT/logs/$MODE.$name.out" 2>&1
+   rc=$?
+   echo "$name rc=$rc wall=$((SECONDS-t0))s $(grep -a '^Terminating' "$ROOT/logs/$MODE.$name.out")"
+   return $rc
+}
+
+echo "host=$(hostname) mode=$MODE start=$(date -Is)"
+cat "$ROOT/build/SOURCE"
+# 16 cores: all 1D runs at once, one thread each.  16 cores: the 2D runs in turn, 16 threads.
+pids=()
+for r in $ONE_D; do
+   selected $r && { run $r & pids+=($!); }
+done
+fail=0
+for r in $TWO_D; do
+   selected $r && { run $r || fail=$((fail+1)); }
+done
+for p in "${pids[@]}"; do wait $p || fail=$((fail+1)); done
+echo "failed runs: $fail   end=$(date -Is)"
+exit $((fail > 0))
