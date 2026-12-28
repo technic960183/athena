@@ -1,0 +1,72 @@
+<comment>
+problem   = 1D streaming of a Gaussian
+reference = Jiang & Oh 2018, arXiv:1712.07117, Sec 4
+configure = --prob=cr_jiang_oh -cr -b -omp -hdf5 -h5double
+steps     = 2560 (dt = 0.25*dx/vmax = 3.90625e-05); output every 256 steps
+
+<job>
+problem_id = gauss_vm50
+
+<output1>
+file_type   = tab
+variable    = prim
+data_format = %.17e
+dcycle      = 256
+
+<time>
+cfl_number = 0.25
+nlim       = -1
+tlim       = 0.099999999990000005   # 0.1*(1-1e-10): round-off cannot add a tiny extra step
+integrator = vl2
+xorder     = 2
+cr_xorder  = 2
+ncycle_out = 256
+
+<mesh>
+nx1    = 256
+x1min  = 0.0
+x1max  = 2.0
+ix1_bc = outflow
+ox1_bc = outflow
+
+nx2    = 1
+x2min  = 0.0
+x2max  = 2.0
+ix2_bc = periodic
+ox2_bc = periodic
+
+nx3    = 1
+x3min  = 0.0
+x3max  = 2.0
+ix3_bc = periodic
+ox3_bc = periodic
+
+num_threads = 1
+
+<meshblock>
+nx1 = 256
+nx2 = 1
+nx3 = 1
+
+<hydro>
+gamma = 1.666666667
+
+<cr>
+vmax        = 50
+max_opacity = 1.0e10
+taucell     = 1.0
+vflx        = 0
+vs_flag     = 1
+src_flag    = 0
+ec_src_flag = 0
+
+<problem>
+sigma      = 5000000000   # vmax*1e+08
+sigma_perp = 5000000000   # vmax*1e+08
+profile    = gaussian
+bfield     = x
+ec_bg      = 0.0
+ec_amp     = 1.0
+ec_coef    = 40.0
+dens       = 1.0
+pgas       = 1.0

@@ -1,0 +1,77 @@
+<comment>
+problem   = 1D cosmic-ray driven wave
+reference = Jiang & Oh 2018, arXiv:1712.07117, Sec 4
+configure = --prob=cr_jiang_oh -cr -b -omp -hdf5 -h5double
+steps     = 2560 (dt = 0.25*dx/vmax = 1.953125e-05); output every 512 steps
+
+<job>
+problem_id = wave
+
+<output1>
+file_type   = tab
+variable    = prim
+data_format = %.17e
+dcycle      = 512
+
+<output2>
+file_type   = hst
+data_format = %.17e
+dcycle      = 512
+
+<time>
+cfl_number = 0.25
+nlim       = -1
+tlim       = 0.049999999995000002   # 0.05*(1-1e-10): round-off cannot add a tiny extra step
+integrator = vl2
+xorder     = 2
+cr_xorder  = 2
+ncycle_out = 512
+
+<mesh>
+nx1    = 256
+x1min  = 0.0
+x1max  = 2.0
+ix1_bc = periodic
+ox1_bc = periodic
+
+nx2    = 1
+x2min  = 0.0
+x2max  = 2.0
+ix2_bc = periodic
+ox2_bc = periodic
+
+nx3    = 1
+x3min  = 0.0
+x3max  = 2.0
+ix3_bc = periodic
+ox3_bc = periodic
+
+num_threads = 1
+
+<meshblock>
+nx1 = 256
+nx2 = 1
+nx3 = 1
+
+<hydro>
+gamma = 1.666666667
+
+<cr>
+vmax        = 100
+max_opacity = 1.0e10
+taucell     = 1.0
+vflx        = 1
+vs_flag     = 1
+src_flag    = 1
+ec_src_flag = 1
+
+<problem>
+sigma      = 50   # vmax*0.5
+sigma_perp = 1e+10   # vmax*1e+08
+profile    = sine
+bfield     = x
+ec_bg      = 20.0
+ec_amp     = 10.0
+wavelength = 2.0
+dens       = 1.0
+pgas       = 1.0

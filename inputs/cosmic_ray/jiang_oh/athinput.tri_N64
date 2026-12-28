@@ -1,0 +1,72 @@
+<comment>
+problem   = 1D streaming of a triangular profile
+reference = Jiang & Oh 2018, arXiv:1712.07117, Sec 4
+configure = --prob=cr_jiang_oh -cr -b -omp -hdf5 -h5double
+steps     = 7680 (dt = 0.25*dx/vmax = 7.8125e-06); output every 1280 steps
+
+<job>
+problem_id = tri_N64
+
+<output1>
+file_type   = tab
+variable    = prim
+data_format = %.17e
+dcycle      = 1280
+
+<time>
+cfl_number = 0.25
+nlim       = -1
+tlim       = 0.059999999993999999   # 0.06*(1-1e-10): round-off cannot add a tiny extra step
+integrator = vl2
+xorder     = 2
+cr_xorder  = 2
+ncycle_out = 1280
+
+<mesh>
+nx1    = 64
+x1min  = 0.0
+x1max  = 2.0
+ix1_bc = user
+ox1_bc = user
+
+nx2    = 1
+x2min  = 0.0
+x2max  = 2.0
+ix2_bc = periodic
+ox2_bc = periodic
+
+nx3    = 1
+x3min  = 0.0
+x3max  = 2.0
+ix3_bc = periodic
+ox3_bc = periodic
+
+num_threads = 1
+
+<meshblock>
+nx1 = 64
+nx2 = 1
+nx3 = 1
+
+<hydro>
+gamma = 1.666666667
+
+<cr>
+vmax        = 1000
+max_opacity = 1.0e10
+taucell     = 1.0
+vflx        = 0
+vs_flag     = 1
+src_flag    = 0
+ec_src_flag = 0
+
+<problem>
+sigma      = 1e+11   # vmax*1e+08
+sigma_perp = 1e+11   # vmax*1e+08
+profile    = triangle
+bfield     = x
+ec_bg      = 1.0
+tri_half   = 1.0
+user_bc    = grad_outflow
+dens       = 1.0
+pgas       = 1.0
