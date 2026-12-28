@@ -6,7 +6,8 @@ usage: check_ic.py <ROOT>/<smoke|data>
 The formulas below are transcribed from GAMER's CR_Streaming test problem (SetGridIC and
 SetBFieldIC), independently of the Athena++ problem generator.  For every run the first
 dump is compared with them and every dump is checked for non-finite values.
-Needs numpy and h5py (and libhdf5 in LD_LIBRARY_PATH for the 2D runs).
+Needs numpy and h5py; for the 2D runs LD_LIBRARY_PATH must hold the lib directories of
+HDF5 and of the Intel runtime (module load intel/oneapi-2023.1.0 hdf5/1.10.6-intel-2023.1.0).
 """
 import glob
 import os
